@@ -1,4 +1,4 @@
-name: Recon embed page
+name: Extract stream link
 
 on:
   workflow_dispatch:
@@ -7,33 +7,28 @@ on:
         description: "Embed page URL"
         required: true
         default: "https://play4u.org/tt27988879"
+      lang:
+        description: "Audio language: hi | ta | te | ml | kn (default hi)"
+        required: false
+        default: "hi"
+      quality:
+        description: "best | worst | 480 | 720 | 1080 | master"
+        required: false
+        default: "best"
       version:
         description: "Stream variant index / id / slug (optional)"
-        required: false
-        default: ""
-      lang:
-        description: "Audio language code, e.g. hi / en / multi (optional)"
-        required: false
-        default: ""
-      quality:
-        description: "best | worst | 480 | 720 | 1080 (optional)"
         required: false
         default: ""
       timeout:
         description: "Capture seconds"
         required: false
-        default: "45"
-      force_after:
-        description: "Seconds before forcing __PA_START__()"
+        default: "40"
+      settle:
+        description: "Seconds to let the player start"
         required: false
-        default: "3"
+        default: "4"
       devok:
         description: "Guard bypass (cookie + DisableDevtool stub)"
-        type: boolean
-        required: false
-        default: true
-      follow:
-        description: "Recover from guard redirect to home"
         type: boolean
         required: false
         default: true
@@ -42,11 +37,6 @@ on:
         type: boolean
         required: false
         default: false
-      download:
-        description: "Also save the selected variant playlist"
-        type: boolean
-        required: false
-        default: true
   schedule:
     - cron: "0 */6 * * *"
 
@@ -54,7 +44,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: recon-${{ github.ref }}
+  group: extract-${{ github.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -62,65 +52,48 @@ defaults:
     shell: bash
 
 jobs:
-  recon:
+  extract:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       TARGET_URL: ${{ inputs.url || 'https://play4u.org/tt27988879' }}
+      LANG_CODE: ${{ inputs.lang || 'hi' }}
+      QUALITY: ${{ inputs.quality || 'best' }}
       VERSION: ${{ inputs.version }}
-      LANG_CODE: ${{ inputs.lang }}
-      QUALITY: ${{ inputs.quality }}
-      TIMEOUT: ${{ inputs.timeout || '45' }}
-      FORCE_AFTER: ${{ inputs.force_after || '3' }}
+      TIMEOUT: ${{ inputs.timeout || '40' }}
+      SETTLE: ${{ inputs.settle || '4' }}
       DEVOK: ${{ inputs.devok }}
-      FOLLOW: ${{ inputs.follow }}
       HEADED: ${{ inputs.headed }}
-      DOWNLOAD: ${{ inputs.download }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install Playwright + Chromium
         run: |
-          set -x
           python -m pip install --upgrade pip
           pip install playwright
           python -m playwright install --with-deps chromium
-          python -c "import playwright, sys; print('playwright ok', sys.version)"
+          python -c "import playwright; print('playwright ok')"
 
-      - name: Verify install
-        run: |
-          python -m pip show playwright || true
-          ls -la ~/.cache/ms-playwright 2>/dev/null || echo "no browser cache"
-          python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          with sync_playwright() as p:
-              print("chromium:", p.chromium.executable_path)
-          PY
-
-      - name: Install xvfb (headed mode only)
+      - name: Install xvfb (headed only)
         if: env.HEADED == 'true'
         run: sudo apt-get update && sudo apt-get install -y xvfb
 
-      - name: Run recon
-        id: recon
+      - name: Run extractor
+        id: run
         run: |
           set +e
           mkdir -p out
           ARGS=()
-          [ -n "$VERSION" ]       && ARGS+=(--version "$VERSION")
-          [ -n "$LANG_CODE" ]     && ARGS+=(--lang "$LANG_CODE")
-          [ -n "$QUALITY" ]       && ARGS+=(--quality "$QUALITY")
-          [ "$DEVOK"  = "false" ] && ARGS+=(--no-devok)
-          [ "$FOLLOW" = "false" ] && ARGS+=(--no-follow)
-          [ "$HEADED" = "true" ]  && ARGS+=(--headed)
-          [ "$DOWNLOAD" = "true" ] && ARGS+=(--download)
-          ARGS+=(--timeout "$TIMEOUT" --force-after "$FORCE_AFTER" --outdir out)
+          [ -n "$LANG_CODE" ] && ARGS+=(--lang "$LANG_CODE")
+          [ -n "$QUALITY" ]   && ARGS+=(--quality "$QUALITY")
+          [ -n "$VERSION" ]   && ARGS+=(--version "$VERSION")
+          [ "$DEVOK" = "false" ] && ARGS+=(--no-devok)
+          [ "$HEADED" = "true" ] && ARGS+=(--headed)
+          ARGS+=(--timeout "$TIMEOUT" --settle "$SETTLE" --outdir out)
 
           if [ "$HEADED" = "true" ]; then
             xvfb-run -a --server-args="-screen 0 1366x768x24" \
@@ -130,10 +103,10 @@ jobs:
           fi
           CODE=${PIPESTATUS[0]}
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
-          echo "recon exit code: $CODE"
+          echo "exit: $CODE"
           exit 0
 
-      - name: Print result
+      - name: Publish link
         if: always()
         run: |
           if [ -f out/report.json ]; then
@@ -141,46 +114,36 @@ jobs:
           import json, os
           d = json.load(open("out/report.json"))
           print("verdict:", d.get("verdict"))
-          print("direct :", d.get("direct_url") or "-")
-          print("error  :", d.get("error") or "-")
-          for f in d.get("findings", [])[:12]:
+          print("video  :", d.get("direct_url") or "-")
+          print("audio  :", d.get("audio_url") or "-")
+          for f in d.get("findings", [])[:10]:
               print(" !", f)
-          for s in d.get("next_steps", [])[:8]:
-              print(" ->", s)
-          if d.get("direct_url"):
-              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
-                  fh.write("\n### Direct link\n```\n%s\n```\n" % d["direct_url"])
-                  fh.write("\nHeaders: `Referer: %s` `Origin: %s`\n"
-                           % (d["headers"].get("Referer", ""), d["headers"].get("Origin", "")))
+          s = os.environ.get("GITHUB_STEP_SUMMARY")
+          if s and d.get("direct_url"):
+              with open(s, "a") as fh:
+                  fh.write("\n### Verified: %s\n```\nvideo: %s\naudio: %s\n```\n"
+                           % (d.get("verified"), d["direct_url"], d.get("audio_url") or "-"))
           PY
           fi
-          echo "--- run.log tail ---"
-          tail -n 40 out/run.log 2>/dev/null || echo "no run.log"
+          echo "--- log tail ---"
+          tail -n 30 out/run.log 2>/dev/null || true
 
-      - name: Summary
+      - name: Commands
         if: always()
         run: |
-          {
-            echo "### Recon summary"
-            if [ -f out/report.md ]; then head -c 50000 out/report.md; else echo "no report"; fi
-            if [ -f out/crash.txt ]; then
-              echo
-              echo '### Crash'
-              echo '```'
-              head -c 15000 out/crash.txt
-              echo '```'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f out/commands.txt ]; then
+            { echo '### Ready commands'; echo '```'; head -c 8000 out/commands.txt; echo '```'; } \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-      - name: Upload report
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: recon-report
+          name: stream-extract
           path: out/
           if-no-files-found: warn
           retention-days: 14
 
       - name: Fail on crash
-        if: steps.recon.outputs.code != '0' && steps.recon.outputs.code != '2'
+        if: steps.run.outputs.code != '0' && steps.run.outputs.code != '2'
         run: exit 1
