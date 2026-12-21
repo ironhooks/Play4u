@@ -8,11 +8,11 @@ on:
         required: true
         default: "https://play4u.org/tt27988879"
       version:
-        description: "Stream variant slug / id / index (optional)"
+        description: "Stream variant index / id / slug (optional)"
         required: false
         default: ""
       lang:
-        description: "Audio language code (optional)"
+        description: "Audio language code, e.g. hi / en / multi (optional)"
         required: false
         default: ""
       quality:
@@ -22,19 +22,60 @@ on:
       timeout:
         description: "Capture seconds"
         required: false
-        default: "40"
+        default: "45"
+      force_after:
+        description: "Seconds before forcing __PA_START__()"
+        required: false
+        default: "3"
+      devok:
+        description: "Guard bypass (cookie + DisableDevtool stub)"
+        type: boolean
+        required: false
+        default: true
+      follow:
+        description: "Recover from guard redirect to home"
+        type: boolean
+        required: false
+        default: true
+      headed:
+        description: "Run with a visible window (xvfb)"
+        type: boolean
+        required: false
+        default: false
+  schedule:
+    - cron: "0 */6 * * *"
 
 permissions:
   contents: read
 
+concurrency:
+  group: recon-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   recon:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      TARGET_URL: ${{ inputs.url || 'https://play4u.org/tt27988879' }}
+      VERSION: ${{ inputs.version }}
+      LANG_CODE: ${{ inputs.lang }}
+      QUALITY: ${{ inputs.quality }}
+      TIMEOUT: ${{ inputs.timeout || '45' }}
+      FORCE_AFTER: ${{ inputs.force_after || '3' }}
+      DEVOK: ${{ inputs.devok }}
+      FOLLOW: ${{ inputs.follow }}
+      HEADED: ${{ inputs.headed }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
@@ -44,34 +85,87 @@ jobs:
           pip install playwright
           python -m playwright install --with-deps chromium
 
+      - name: Install xvfb (headed mode only)
+        if: env.HEADED == 'true'
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
       - name: Run recon
         id: recon
         continue-on-error: true
-        env:
-          URL: ${{ inputs.url }}
-          VERSION: ${{ inputs.version }}
-          LANG_CODE: ${{ inputs.lang }}
-          QUALITY: ${{ inputs.quality }}
-          TIMEOUT: ${{ inputs.timeout || '40' }}
         run: |
-          python recon.py "$URL" \
-            ${VERSION:+--version "$VERSION"} \
-            ${LANG_CODE:+--lang "$LANG_CODE"} \
-            ${QUALITY:+--quality "$QUALITY"} \
-            --timeout "$TIMEOUT" --outdir out
+          ARGS=()
+          [ -n "$VERSION" ]     && ARGS+=(--version "$VERSION")
+          [ -n "$LANG_CODE" ]   && ARGS+=(--lang "$LANG_CODE")
+          [ -n "$QUALITY" ]     && ARGS+=(--quality "$QUALITY")
+          [ "$DEVOK"   = "true" ] && ARGS+=(--devok)
+          [ "$DEVOK"   = "false" ] && ARGS+=(--no-devok)
+          [ "$FOLLOW"  = "false" ] && ARGS+=(--no-follow)
+          [ "$HEADED"  = "true" ]  && ARGS+=(--headed)
+          ARGS+=(--timeout "$TIMEOUT" --force-after "$FORCE_AFTER" --outdir out)
+
+          if [ "$HEADED" = "true" ]; then
+            xvfb-run -a --server-args="-screen 0 1366x768x24" \
+              python recon.py "$TARGET_URL" "${ARGS[@]}"
+          else
+            python recon.py "$TARGET_URL" "${ARGS[@]}"
+          fi
+
+      - name: Print result
+        if: always()
+        run: |
+          if [ -f out/report.json ]; then
+            python - <<'PY'
+          import json, os
+          d = json.load(open("out/report.json"))
+          print("verdict:", d.get("verdict"))
+          print("direct :", d.get("direct_url") or "-")
+          print("guard_ok:", d.get("state", {}).get("guard_ok"))
+          for f in d.get("findings", [])[:12]:
+              print(" !", f)
+          for s in d.get("next_steps", [])[:8]:
+              print(" ->", s)
+          if d.get("direct_url"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+                  fh.write("\n### Direct link\n```\n%s\n```\n" % d["direct_url"])
+                  fh.write("\nHeaders: `Referer: %s` `Origin: %s`\n"
+                           % (d["headers"]["Referer"], d["headers"]["Origin"]))
+          PY
+          else
+            echo "no report.json produced"
+          fi
 
       - name: Summary
         if: always()
         run: |
-          if [ -f out/report.md ]; then
-            head -c 60000 out/report.md >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "No report produced." >> "$GITHUB_STEP_SUMMARY"
-          fi
+          {
+            echo "### Recon summary"
+            if [ -f out/report.md ]; then
+              head -c 55000 out/report.md
+            else
+              echo "No report produced."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload report
         if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: recon-report
           path: out/
           if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload direct link only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: direct-link
+          path: |
+            out/report.json
+            out/master.m3u8
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Fail on crash
+        if: steps.recon.outcome == 'failure'
+        run: exit 1
