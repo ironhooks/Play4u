@@ -1,0 +1,70 @@
+name: Scrape direct stream link
+
+on:
+  workflow_dispatch:
+    inputs:
+      embed_url:
+        description: "Embed page URL"
+        required: true
+        default: "https://play4u.org/tt27988879"
+      quality:
+        description: "Variant: best | worst | auto"
+        required: false
+        default: "best"
+  schedule:
+    - cron: "0 */6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scrape-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright + Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Run scraper
+        id: run
+        continue-on-error: true
+        env:
+          EMBED_URL: ${{ inputs.embed_url || 'https://play4u.org/tt27988879' }}
+          QUALITY: ${{ inputs.quality || 'best' }}
+        run: python scrape.py "$EMBED_URL" --quality "$QUALITY" --wait 35 --json out.json
+
+      - name: Job summary
+        if: always()
+        run: |
+          echo "### Scrape result" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f out.json ]; then
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat out.json >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No output file produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stream-link
+          path: out.json
+          if-no-files-found: warn
+
+      - name: Fail if nothing found
+        if: steps.run.outcome == 'failure'
+        run: exit 1
