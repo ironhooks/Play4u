@@ -2,13 +2,15 @@
 """
 Embed page recon + stream extraction (play4u and similar players).
 
-v2 changes vs v1:
-  * sets the guard bypass cookie (playarchive_adev) -> DisableDevtool skipped
+Captures all network traffic, page state, console output and screenshots,
+writes a triage report, and extracts the direct stream URL.
+
+Guard handling:
+  * sets the bypass cookie (playarchive_adev) -> DisableDevtool is skipped
   * neutralises window.DisableDevtool as a second line of defence
   * watchdog: if the guard redirects to "/", navigates back to the target
   * forces window.__PA_START__() if the guard still has not passed
   * extracts unsealed URLs straight from window.__PA_PLAY__ (network = backup)
-  * variant / language / quality selection on the real URL list
 
   python recon.py https://play4u.org/tt27988879
   python recon.py URL --version 1 --lang hi --quality 1080 --download
@@ -20,8 +22,10 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
@@ -182,7 +186,7 @@ def parse_variants(text: str, base: str) -> list:
 
 
 def parse_audio_groups(text: str) -> dict:
-    out = {}
+    out: dict[str, list] = {}
     for line in text.replace("\r", "").split("\n"):
         if not line.startswith("#EXT-X-MEDIA"):
             continue
@@ -201,17 +205,36 @@ def safe_name(i: int, url: str) -> str:
     return f"{i:03d}_{tail}"
 
 
-def run(args) -> int:
-    from playwright.sync_api import sync_playwright
+def fetch_text(url: str, headers: dict, timeout: int = 30000) -> str | None:
+    """Manifest text fetch (browser request context, TLS fingerprint matches)."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return None
+    try:
+        with sync_playwright() as pw:
+            req = pw.request.new_context(extra_http_headers=headers)
+            resp = req.get(url, timeout=timeout)
+            text = resp.text() if resp.ok else None
+            req.dispose()
+            return text
+    except Exception as exc:
+        log(f"manifest fetch failed: {exc}")
+        return None
 
+
+def run(args) -> int:
     out = Path(args.outdir)
     bodies, shots = out / "bodies", out / "shots"
     for d in (out, bodies, shots):
         d.mkdir(parents=True, exist_ok=True)
 
+    from playwright.sync_api import sync_playwright
+
     target = with_params(args.url, args.version, args.lang, args.quality)
-    origin = "{0.scheme}://{0.netloc}".format(urlparse(target))
-    host = urlparse(target).netloc
+    parsed = urlparse(target)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    host = parsed.netloc
 
     entries: list[dict] = []
     by_url: dict[str, dict] = {}
@@ -224,7 +247,7 @@ def run(args) -> int:
     redirects = 0
     forced = 0
 
-    def add(url: str, rtype: str, **extra) -> dict | None:
+    def add(url: str, rtype: str) -> dict | None:
         if not url or url.startswith(("data:", "blob:")) or len(entries) >= MAX_ENTRIES:
             return None
         try:
@@ -252,8 +275,10 @@ def run(args) -> int:
             headless=not args.headed,
             args=[
                 "--disable-blink-features=AutomationControlled",
-                "--no-sandbox", "--disable-dev-shm-usage",
-                "--autoplay-policy=no-user-gesture-required", "--mute-audio",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--autoplay-policy=no-user-gesture-required",
+                "--mute-audio",
             ],
         )
         ctx = browser.new_context(
@@ -268,8 +293,8 @@ def run(args) -> int:
                 try:
                     ctx.add_cookies([{"name": "playarchive_adev", "value": "1",
                                       "domain": dom, "path": "/"}])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log(f"cookie {dom}: {exc}")
         page = ctx.new_page()
 
         try:
@@ -277,13 +302,16 @@ def run(args) -> int:
             cdp.send("Network.enable")
 
             def on_will_send(params):
-                ini = params.get("initiator") or {}
-                frame = ((ini.get("stack") or {}).get("callFrames") or [{}])[0]
-                initiators[params["request"]["url"]] = {
-                    "type": ini.get("type", ""),
-                    "from": frame.get("url", ini.get("url", "")),
-                    "line": frame.get("lineNumber"),
-                }
+                try:
+                    ini = params.get("initiator") or {}
+                    frame = ((ini.get("stack") or {}).get("callFrames") or [{}])[0]
+                    initiators[params["request"]["url"]] = {
+                        "type": ini.get("type", ""),
+                        "from": frame.get("url", ini.get("url", "")),
+                        "line": frame.get("lineNumber"),
+                    }
+                except Exception:
+                    pass
 
             cdp.on("Network.requestWillBeSent", on_will_send)
         except Exception as exc:
@@ -317,7 +345,7 @@ def run(args) -> int:
 
         deadline = started + args.timeout
         shot_at = {3, 8, 15, 25}
-        taken: set[int] = set()
+        taken: set = set()
         state: dict = {}
         while time.time() < deadline:
             page.wait_for_timeout(400)
@@ -337,7 +365,6 @@ def run(args) -> int:
             except Exception:
                 state = {}
 
-            # guard bhaage geche? abar target e nao
             cur = page.url or ""
             if args.follow and redirects < 3 and not state.get("has_play"):
                 if cur.rstrip("/") == origin.rstrip("/") and target.rstrip("/") != origin.rstrip("/"):
@@ -346,9 +373,9 @@ def run(args) -> int:
                     goto(target)
                     continue
 
-            # guard atke ache? jore unseal chali
             if (args.devok and not state.get("guard_ok") and state.get("has_play")
-                    and state.get("start_fn") == "function" and forced < 2 and elapsed >= args.force_after):
+                    and state.get("start_fn") == "function" and forced < 2
+                    and elapsed >= args.force_after):
                 forced += 1
                 try:
                     page.evaluate("window.__PA_START__ && window.__PA_START__()")
@@ -367,7 +394,7 @@ def run(args) -> int:
             pass
 
         final_state = state or {}
-        unsealed = []
+        unsealed: list[str] = []
         if final_state.get("video_url"):
             unsealed.append(final_state["video_url"])
         for s in final_state.get("streams") or []:
@@ -387,7 +414,8 @@ def run(args) -> int:
             if not any(t in (e["mime"] or "") for t in TEXTY_MIME):
                 continue
             try:
-                resp = page.request.get(e["url"], headers={"Referer": target, "User-Agent": args.ua}, timeout=20000)
+                resp = page.request.get(
+                    e["url"], headers={"Referer": target, "User-Agent": args.ua}, timeout=20000)
                 if not resp.ok:
                     continue
                 body = resp.text()[:BODY_LIMIT]
@@ -403,7 +431,8 @@ def run(args) -> int:
             html = page.content()
         except Exception:
             pass
-        page_url, page_title = page.url, ""
+        page_url = page.url
+        page_title = ""
         try:
             page_title = page.title()
         except Exception:
@@ -425,46 +454,48 @@ def run(args) -> int:
         hosts[e["host"]] = hosts.get(e["host"], 0) + 1
     bad = [e for e in entries if e["status"] in (401, 403, 429) or e.get("status") == 0]
 
-    # ---- selection: version -> lang -> quality ----
-    pool = [u for u in unsealed] or [e["url"] for e in hls]
-    chosen, master, variants, audio_groups = "", "", [], {}
+    headers = {"Referer": target, "Origin": origin, "User-Agent": args.ua, "Accept": "*/*"}
+    pool = list(unsealed) or [e["url"] for e in hls]
+    chosen = ""
+    master = ""
+    variants: list[dict] = []
+    audio_groups: dict = {}
+
     if args.version:
         key = args.version.lower()
         for i, s in enumerate(streams):
-            if str(s.get("id")) == key or str(s.get("slug") or "").lower() == key or str(i) == key:
+            if (str(s.get("id")) == key or str(s.get("slug") or "").lower() == key or str(i) == key):
                 if s.get("m3u8"):
                     pool = [s["m3u8"]]
                 break
     if args.lang:
         want = args.lang.lower()
-        filt = [s["m3u8"] for s in streams if s.get("m3u8") and want in [l.lower() for l in s.get("langs") or []]]
+        filt = [s["m3u8"] for s in streams
+                if s.get("m3u8") and want in [x.lower() for x in s.get("langs") or []]]
         if filt:
             pool = filt
+
     if pool:
         chosen = pool[0]
         master = chosen
-        headers = {"Referer": target, "Origin": origin, "User-Agent": args.ua, "Accept": "*/*"}
-        try:
-            with sync_playwright() as pw2:
-                req = pw2.request.new_context(extra_http_headers=headers)
-                resp = req.get(chosen, timeout=30000)
-                if resp.ok:
-                    text = resp.text()
-                    variants = parse_variants(text, chosen)
-                    audio_groups = parse_audio_groups(text)
-                    (out / "master.m3u8").write_text(text, encoding="utf-8")
-                    if variants and args.quality not in ("", "auto"):
-                        if args.quality == "worst":
-                            pick = min(variants, key=lambda v: v["bandwidth"])
-                        elif args.quality == "best":
-                            pick = max(variants, key=lambda v: v["bandwidth"])
-                        else:
-                            want = int(re.sub(r"\D", "", args.quality) or 0)
-                            pick = min(variants, key=lambda v: abs(v["height"] - want))
-                        chosen = pick["url"]
-                req.dispose()
-        except Exception as exc:
-            log(f"manifest check failed: {exc}")
+        text = fetch_text(chosen, headers)
+        if text:
+            (out / "master.m3u8").write_text(text, encoding="utf-8")
+            variants = parse_variants(text, chosen)
+            audio_groups = parse_audio_groups(text)
+            if variants and args.quality not in ("", "auto"):
+                if args.quality == "worst":
+                    pick = min(variants, key=lambda v: v["bandwidth"])
+                elif args.quality == "best":
+                    pick = max(variants, key=lambda v: v["bandwidth"])
+                else:
+                    want = int(re.sub(r"\D", "", args.quality) or 0)
+                    pick = min(variants, key=lambda v: abs(v["height"] - want))
+                chosen = pick["url"]
+            if args.download and chosen != master:
+                vtext = fetch_text(chosen, headers)
+                if vtext:
+                    (out / "variant.m3u8").write_text(vtext, encoding="utf-8")
 
     direct = chosen
     verdict = "stream found" if direct else "no stream url observed"
@@ -487,7 +518,8 @@ def run(args) -> int:
     if dash and not hls:
         findings.append("Only DASH observed, no HLS.")
     if streams:
-        findings.append(f"{len(streams)} variant(s) declared, {sum(1 for s in streams if s.get('m3u8'))} with URL.")
+        findings.append(f"{len(streams)} variant(s) declared, "
+                        f"{sum(1 for s in streams if s.get('m3u8'))} with URL.")
     if len(langs) > 1:
         findings.append(f"{len(langs)} audio languages: {', '.join(langs)}")
     if redirects:
@@ -514,15 +546,17 @@ def run(args) -> int:
 
     report = {
         "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "input_url": args.url, "target_url": target, "page_url": page_url, "title": page_title,
+        "input_url": args.url, "target_url": target,
+        "page_url": page_url, "title": page_title,
         "verdict": verdict, "direct_url": direct, "master_url": master,
         "bypass": {"devok": args.devok, "redirects_recovered": redirects, "forced_start": forced},
         "selection": {"version": args.version, "lang": args.lang, "quality": args.quality},
-        "headers": {"User-Agent": args.ua, "Referer": target, "Origin": origin},
+        "headers": headers,
         "streams_declared": streams, "languages_declared": langs,
         "variants": variants, "audio_groups": audio_groups,
         "findings": findings, "next_steps": steps, "state": final_state,
-        "counts": {"requests": len(entries), "candidates": len(candidates), "api": len(apis), "failed": len(bad)},
+        "counts": {"requests": len(entries), "candidates": len(candidates),
+                   "api": len(apis), "failed": len(bad)},
         "hosts": dict(sorted(hosts.items(), key=lambda kv: -kv[1])[:40]),
         "candidates": candidates[:120], "api": apis[:80],
         "console": console[-200:], "errors": errors[-50:], "websocket": ws_frames[:120],
@@ -543,11 +577,14 @@ def run(args) -> int:
         "", "## Direct link", f"`{direct or '-'}`", "",
         "## Variants", *([f"- {v['height']}p bw={v['bandwidth']} `{v['url'][:150]}`" for v in variants] or ["- none"]),
         "", "## Stream candidates", "| score | kind | status | mime | url |", "|---|---|---|---|---|",
-        *[f"| {c['score']} | {c['kind']} | {c['status']} | {c['mime'][:40]} | `{c['url'][:180]}` |" for c in candidates[:60]],
+        *[f"| {c['score']} | {c['kind']} | {c['status']} | {c['mime'][:40]} | `{c['url'][:180]}` |"
+          for c in candidates[:60]],
         "", "## API / XHR", "| status | mime | url |", "|---|---|---|",
         *[f"| {a['status']} | {a['mime'][:30]} | `{a['url'][:170]}` |" for a in apis[:40]],
         "", "## Declared variants",
-        *([f"- id={s.get('id')} slug={s.get('slug')} label={s.get('label')} langs={','.join(s.get('langs') or [])} m3u8={'yes' if s.get('m3u8') else 'empty'}" for s in streams] or ["- none"]),
+        *([f"- id={s.get('id')} slug={s.get('slug')} label={s.get('label')} "
+           f"langs={','.join(s.get('langs') or [])} m3u8={'yes' if s.get('m3u8') else 'empty'}"
+           for s in streams] or ["- none"]),
         "", "## Player state", "```json",
         json.dumps({k: v for k, v in final_state.items() if k != "scripts"}, indent=2)[:3000], "```",
         "", "## Console (tail)", "```",
@@ -567,6 +604,33 @@ def run(args) -> int:
     return 0 if direct else 2
 
 
+def _env_state() -> str:
+    lines = [f"python: {sys.version.split()[0]}"]
+    for cmd in (["-m", "pip", "show", "playwright"], ["-m", "playwright", "--version"]):
+        try:
+            r = subprocess.run([sys.executable] + cmd, capture_output=True, text=True, timeout=60)
+            lines.append(f"$ {' '.join(cmd)} -> {r.returncode}")
+            lines.append((r.stdout + r.stderr).strip()[:1200])
+        except Exception as exc:
+            lines.append(f"$ {' '.join(cmd)} -> {exc}")
+    return "\n".join(lines)
+
+
+def _minimal_report(out: Path, args, reason: str) -> None:
+    payload = {
+        "verdict": "crash", "input_url": args.url, "error": reason,
+        "counts": {"requests": 0, "candidates": 0, "api": 0, "failed": 0},
+        "findings": [f"CRASH: {reason}"],
+        "next_steps": ["Open out/crash.txt and the recon step log."],
+        "headers": {}, "candidates": [], "api": [], "console": [], "errors": [],
+        "network": [], "streams_declared": [], "variants": [],
+    }
+    (out / "report.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    (out / "report.md").write_text(
+        f"# Recon report\n\n- verdict: **crash**\n- reason: `{reason}`\n\nSee `crash.txt`.\n",
+        encoding="utf-8")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("url")
@@ -579,13 +643,26 @@ def main() -> int:
     ap.add_argument("--bodies", type=int, default=25)
     ap.add_argument("--ua", default=UA)
     ap.add_argument("--headed", action="store_true")
-    ap.add_argument("--no-devok", dest="devok", action="store_false", help="disable bypass")
-    ap.add_argument("--no-follow", dest="follow", action="store_false", help="disable redirect watchdog")
+    ap.add_argument("--download", action="store_true")
+    ap.add_argument("--no-devok", dest="devok", action="store_false")
+    ap.add_argument("--no-follow", dest="follow", action="store_false")
     args = ap.parse_args()
+
+    out = Path(args.outdir)
+    out.mkdir(parents=True, exist_ok=True)
     try:
         return run(args)
-    except ImportError:
-        log("playwright missing: pip install playwright && python -m playwright install chromium")
+    except ImportError as exc:
+        reason = f"playwright missing: {exc}"
+        log(reason)
+        (out / "crash.txt").write_text(reason + "\n\n" + _env_state(), encoding="utf-8")
+        _minimal_report(out, args, reason)
+        return 1
+    except Exception:
+        tb = traceback.format_exc()
+        log(tb)
+        (out / "crash.txt").write_text(tb + "\n\n" + _env_state(), encoding="utf-8")
+        _minimal_report(out, args, tb.strip().splitlines()[-1])
         return 1
 
 
