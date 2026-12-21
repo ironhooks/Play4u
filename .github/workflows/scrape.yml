@@ -1,30 +1,36 @@
-name: Scrape direct stream link
+name: Recon embed page
 
 on:
   workflow_dispatch:
     inputs:
-      embed_url:
+      url:
         description: "Embed page URL"
         required: true
         default: "https://play4u.org/tt27988879"
-      quality:
-        description: "Variant: best | worst | auto"
+      version:
+        description: "Stream variant slug / id / index (optional)"
         required: false
-        default: "best"
-  schedule:
-    - cron: "0 */6 * * *"
+        default: ""
+      lang:
+        description: "Audio language code (optional)"
+        required: false
+        default: ""
+      quality:
+        description: "best | worst | 480 | 720 | 1080 (optional)"
+        required: false
+        default: ""
+      timeout:
+        description: "Capture seconds"
+        required: false
+        default: "40"
 
 permissions:
   contents: read
 
-concurrency:
-  group: scrape-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  scrape:
+  recon:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -38,33 +44,34 @@ jobs:
           pip install playwright
           python -m playwright install --with-deps chromium
 
-      - name: Run scraper
-        id: run
+      - name: Run recon
+        id: recon
         continue-on-error: true
         env:
-          EMBED_URL: ${{ inputs.embed_url || 'https://play4u.org/tt27988879' }}
-          QUALITY: ${{ inputs.quality || 'best' }}
-        run: python scrape.py "$EMBED_URL" --quality "$QUALITY" --wait 35 --json out.json
+          URL: ${{ inputs.url }}
+          VERSION: ${{ inputs.version }}
+          LANG_CODE: ${{ inputs.lang }}
+          QUALITY: ${{ inputs.quality }}
+          TIMEOUT: ${{ inputs.timeout || '40' }}
+        run: |
+          python recon.py "$URL" \
+            ${VERSION:+--version "$VERSION"} \
+            ${LANG_CODE:+--lang "$LANG_CODE"} \
+            ${QUALITY:+--quality "$QUALITY"} \
+            --timeout "$TIMEOUT" --outdir out
 
-      - name: Job summary
+      - name: Summary
         if: always()
         run: |
-          echo "### Scrape result" >> "$GITHUB_STEP_SUMMARY"
-          if [ -f out.json ]; then
-            echo '```json' >> "$GITHUB_STEP_SUMMARY"
-            cat out.json >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          if [ -f out/report.md ]; then
+            head -c 60000 out/report.md >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "No output file produced." >> "$GITHUB_STEP_SUMMARY"
+            echo "No report produced." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stream-link
-          path: out.json
+          name: recon-report
+          path: out/
           if-no-files-found: warn
-
-      - name: Fail if nothing found
-        if: steps.run.outcome == 'failure'
-        run: exit 1
