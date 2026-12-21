@@ -42,6 +42,11 @@ on:
         type: boolean
         required: false
         default: false
+      download:
+        description: "Also save the selected variant playlist"
+        type: boolean
+        required: false
+        default: true
   schedule:
     - cron: "0 */6 * * *"
 
@@ -70,6 +75,7 @@ jobs:
       DEVOK: ${{ inputs.devok }}
       FOLLOW: ${{ inputs.follow }}
       HEADED: ${{ inputs.headed }}
+      DOWNLOAD: ${{ inputs.download }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -81,9 +87,21 @@ jobs:
 
       - name: Install Playwright + Chromium
         run: |
+          set -x
           python -m pip install --upgrade pip
           pip install playwright
           python -m playwright install --with-deps chromium
+          python -c "import playwright, sys; print('playwright ok', sys.version)"
+
+      - name: Verify install
+        run: |
+          python -m pip show playwright || true
+          ls -la ~/.cache/ms-playwright 2>/dev/null || echo "no browser cache"
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              print("chromium:", p.chromium.executable_path)
+          PY
 
       - name: Install xvfb (headed mode only)
         if: env.HEADED == 'true'
@@ -91,24 +109,29 @@ jobs:
 
       - name: Run recon
         id: recon
-        continue-on-error: true
         run: |
+          set +e
+          mkdir -p out
           ARGS=()
-          [ -n "$VERSION" ]     && ARGS+=(--version "$VERSION")
-          [ -n "$LANG_CODE" ]   && ARGS+=(--lang "$LANG_CODE")
-          [ -n "$QUALITY" ]     && ARGS+=(--quality "$QUALITY")
-          [ "$DEVOK"   = "true" ] && ARGS+=(--devok)
-          [ "$DEVOK"   = "false" ] && ARGS+=(--no-devok)
-          [ "$FOLLOW"  = "false" ] && ARGS+=(--no-follow)
-          [ "$HEADED"  = "true" ]  && ARGS+=(--headed)
+          [ -n "$VERSION" ]       && ARGS+=(--version "$VERSION")
+          [ -n "$LANG_CODE" ]     && ARGS+=(--lang "$LANG_CODE")
+          [ -n "$QUALITY" ]       && ARGS+=(--quality "$QUALITY")
+          [ "$DEVOK"  = "false" ] && ARGS+=(--no-devok)
+          [ "$FOLLOW" = "false" ] && ARGS+=(--no-follow)
+          [ "$HEADED" = "true" ]  && ARGS+=(--headed)
+          [ "$DOWNLOAD" = "true" ] && ARGS+=(--download)
           ARGS+=(--timeout "$TIMEOUT" --force-after "$FORCE_AFTER" --outdir out)
 
           if [ "$HEADED" = "true" ]; then
             xvfb-run -a --server-args="-screen 0 1366x768x24" \
-              python recon.py "$TARGET_URL" "${ARGS[@]}"
+              python recon.py "$TARGET_URL" "${ARGS[@]}" 2>&1 | tee out/run.log
           else
-            python recon.py "$TARGET_URL" "${ARGS[@]}"
+            python recon.py "$TARGET_URL" "${ARGS[@]}" 2>&1 | tee out/run.log
           fi
+          CODE=${PIPESTATUS[0]}
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "recon exit code: $CODE"
+          exit 0
 
       - name: Print result
         if: always()
@@ -119,7 +142,7 @@ jobs:
           d = json.load(open("out/report.json"))
           print("verdict:", d.get("verdict"))
           print("direct :", d.get("direct_url") or "-")
-          print("guard_ok:", d.get("state", {}).get("guard_ok"))
+          print("error  :", d.get("error") or "-")
           for f in d.get("findings", [])[:12]:
               print(" !", f)
           for s in d.get("next_steps", [])[:8]:
@@ -128,21 +151,24 @@ jobs:
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
                   fh.write("\n### Direct link\n```\n%s\n```\n" % d["direct_url"])
                   fh.write("\nHeaders: `Referer: %s` `Origin: %s`\n"
-                           % (d["headers"]["Referer"], d["headers"]["Origin"]))
+                           % (d["headers"].get("Referer", ""), d["headers"].get("Origin", "")))
           PY
-          else
-            echo "no report.json produced"
           fi
+          echo "--- run.log tail ---"
+          tail -n 40 out/run.log 2>/dev/null || echo "no run.log"
 
       - name: Summary
         if: always()
         run: |
           {
             echo "### Recon summary"
-            if [ -f out/report.md ]; then
-              head -c 55000 out/report.md
-            else
-              echo "No report produced."
+            if [ -f out/report.md ]; then head -c 50000 out/report.md; else echo "no report"; fi
+            if [ -f out/crash.txt ]; then
+              echo
+              echo '### Crash'
+              echo '```'
+              head -c 15000 out/crash.txt
+              echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -155,17 +181,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Upload direct link only
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: direct-link
-          path: |
-            out/report.json
-            out/master.m3u8
-          if-no-files-found: warn
-          retention-days: 30
-
       - name: Fail on crash
-        if: steps.recon.outcome == 'failure'
+        if: steps.recon.outputs.code != '0' && steps.recon.outputs.code != '2'
         run: exit 1
